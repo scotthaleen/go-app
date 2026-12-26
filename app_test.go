@@ -3,10 +3,12 @@ package app
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -360,6 +362,78 @@ func TestStartupRollbackStopsComponentInitializedAfterCancellation(t *testing.T)
 	if lateStopCount != 1 {
 		t.Fatalf("late component stop count = %d, want 1", lateStopCount)
 	}
+}
+
+type cancelOnInit struct {
+	slog.Handler
+	cancel context.CancelFunc
+}
+
+func (h cancelOnInit) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h cancelOnInit) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == "component initialized" {
+		h.cancel()
+	}
+	return nil
+}
+
+func TestStartChecksCancellationAfterLastGroup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stops := 0
+	c := NewComponent(WithOnStop(func(context.Context) error {
+		stops++
+		return nil
+	}))
+	// Cancel after the callback succeeds but before Start reports success.
+	a := New(t.Context(), WithComponent(c), WithLogger(slog.New(cancelOnInit{cancel: cancel})))
+	if err := a.Start(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start = %v, want cancellation", err)
+	}
+	if stops != 1 {
+		t.Fatalf("rollback stops = %d, want 1", stops)
+	}
+	if err := a.Close(t.Context()); err != nil || stops != 1 {
+		t.Fatalf("Close = %v, total stops = %d", err, stops)
+	}
+}
+
+func TestCloseAfterRollbackDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var stops []string
+		provider := NewComponent(WithOnStop(func(context.Context) error {
+			stops = append(stops, "provider")
+			if len(stops) == 1 {
+				return errors.New("retry")
+			}
+			return nil
+		}))
+		release := make(chan struct{})
+		consumer := NewComponent(WithOnStart(func(context.Context) error {
+			<-release
+			return nil
+		}), WithOnStop(func(context.Context) error {
+			stops = append(stops, "consumer")
+			return nil
+		}))
+		a := New(t.Context(), WithStartTimeout(time.Second), WithStopTimeout(time.Second),
+			WithComponent(provider), WithComponent(consumer))
+		err := a.Start(t.Context())
+		close(release)
+		synctest.Wait()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Start = %v, want deadline exceeded", err)
+		}
+		for range 2 {
+			if err := a.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !reflect.DeepEqual(stops, []string{"provider", "consumer", "provider"}) {
+			t.Fatalf("stop order = %v", stops)
+		}
+	})
 }
 
 func TestStartupFailureClosesApp(t *testing.T) {

@@ -328,6 +328,7 @@ Startup:
 - If startup fails, the app context is canceled and the app is closed.
 - Every initialized component whose `OnStart` returned nil is stopped during rollback.
 - If a canceled `OnStart` returns nil while rollback is waiting for callbacks, that component is also stopped before rollback returns.
+- If rollback times out, call `Close` again with a fresh shutdown context. The app retains pending callbacks and retries unfinished cleanup without repeating successful stops.
 - Outstanding `OnStart` callbacks are waited for with the shutdown context.
 
 Shutdown:

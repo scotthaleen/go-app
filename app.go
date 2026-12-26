@@ -28,6 +28,7 @@ type App struct {
 
 	startupGroups [][]*Component
 	initialized   []*Component
+	pending       []pendingComponentStart
 	startWG       sync.WaitGroup
 
 	startTimeout   time.Duration
@@ -217,15 +218,9 @@ func (a *App) Start(ctx context.Context) error {
 	if ctx != nil {
 		var cancel context.CancelFunc
 		startCtx, cancel = context.WithCancel(a.ctx)
-		linkedStartCtx := startCtx
-		go func() {
-			select {
-			case <-ctx.Done():
-				cancel()
-			case <-linkedStartCtx.Done():
-			}
-		}()
 		defer cancel()
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
 	}
 	if a.startTimeout > 0 {
 		var cancel context.CancelFunc
@@ -233,19 +228,30 @@ func (a *App) Start(ctx context.Context) error {
 		defer cancel()
 	}
 
-	for _, group := range a.startupGroups {
-		initialized, pending, err := a.startGroup(startCtx, group)
-		a.addInitialized(initialized)
-		if err != nil {
-			a.cancel()
-			a.markClosed()
-			stopCtx := a.shutdownContext()
-			defer stopCtx.cancel()
-			stopErr := a.stopInitialized(stopCtx.ctx)
-			waitErr := a.waitStartCallbacks(stopCtx.ctx)
-			lateStopErr := a.stopPendingInitialized(stopCtx.ctx, pending)
-			return errors.Join(err, stopErr, waitErr, lateStopErr)
+	// Cancellation forwarding is asynchronous. Check the caller directly
+	// before starting work and after each group, including the last one.
+	check := func() error {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
 		}
+		return startCtx.Err()
+	}
+	err := check()
+	for _, group := range a.startupGroups {
+		if err != nil {
+			break
+		}
+		var initialized []*Component
+		initialized, a.pending, err = a.startGroup(startCtx, group)
+		a.addInitialized(initialized)
+		if err == nil {
+			err = check()
+		}
+	}
+	if err != nil {
+		stopCtx := a.shutdownContext()
+		defer stopCtx.cancel()
+		return errors.Join(err, a.Close(stopCtx.ctx))
 	}
 	return nil
 }
@@ -259,6 +265,7 @@ func (a *App) Start(ctx context.Context) error {
 // lifecycle methods.
 func (a *App) Stop(ctx context.Context) error {
 	a.markClosed()
+	a.addInitialized(a.collectPending())
 	return a.stopInitialized(a.stopContext(ctx))
 }
 
@@ -285,11 +292,14 @@ func (a *App) addInitialized(components []*Component) {
 // request context.
 func (a *App) Close(ctx context.Context) error {
 	a.RequestShutdown()
-	a.markClosed()
+	stopErr := a.Stop(ctx)
 	stopCtx := a.stopContext(ctx)
-	stopErr := a.stopInitialized(stopCtx)
 	waitErr := a.waitStartCallbacks(stopCtx)
-	return errors.Join(stopErr, waitErr)
+	// Only stop newly completed starts here. Failed stops are retried on
+	// the next call, never twice within the same shutdown attempt.
+	remaining, lateErr := a.stopComponents(stopCtx, a.collectPending())
+	a.addInitialized(remaining)
+	return errors.Join(stopErr, waitErr, lateErr)
 }
 
 // RunOnce starts the app, runs fn with the app context, then closes the app.
@@ -468,21 +478,23 @@ func (a *App) stopInitialized(ctx context.Context) error {
 	return err
 }
 
-func (a *App) stopPendingInitialized(ctx context.Context, pending []pendingComponentStart) error {
-	initialized := make([]*Component, 0, len(pending))
-	for _, start := range pending {
+// Keep unresolved callbacks across shutdown deadlines so a later Close
+// can still release any resources they acquire.
+func (a *App) collectPending() []*Component {
+	var initialized []*Component
+	var pending []pendingComponentStart
+	for _, start := range a.pending {
 		select {
 		case result := <-start.result:
 			if result.initialized {
 				initialized = append(initialized, start.component)
 			}
 		default:
+			pending = append(pending, start)
 		}
 	}
-
-	remaining, err := a.stopComponents(ctx, initialized)
-	a.addInitialized(remaining)
-	return err
+	a.pending = pending
+	return initialized
 }
 
 func (a *App) stopComponents(ctx context.Context, components []*Component) ([]*Component, error) {
