@@ -23,8 +23,9 @@ const (
 type App struct {
 	mu sync.Mutex
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	observer func(Event)
 
 	startupGroups [][]*Component
 	initialized   []*Component
@@ -49,6 +50,9 @@ var (
 // RequestShutdownFunc requests cancellation of the app runtime context.
 type RequestShutdownFunc func()
 
+// RequestShutdownCauseFunc lets components request shutdown with a reason.
+type RequestShutdownCauseFunc func(error)
+
 // RuntimeContext carries app-lifetime cancellation and registry values for
 // runtime goroutines started by components.
 type RuntimeContext struct {
@@ -67,7 +71,7 @@ type StartupItem struct {
 
 // New creates an App derived from ctx.
 func New(ctx context.Context, opts ...Option) *App {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancelCause(ctx)
 	a := &App{
 		ctx:            ctx,
 		cancel:         cancel,
@@ -76,7 +80,8 @@ func New(ctx context.Context, opts ...Option) *App {
 		logger:         slog.Default(),
 		signalHandling: true,
 	}
-	a.ctx = Register[RequestShutdownFunc](a.ctx, RequestShutdownFunc(cancel))
+	a.ctx = Register(a.ctx, RequestShutdownFunc(a.RequestShutdown))
+	a.ctx = Register(a.ctx, RequestShutdownCauseFunc(a.RequestShutdownCause))
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -196,7 +201,11 @@ func (a *App) Context() context.Context { return a.ctx }
 func (a *App) Done() <-chan struct{} { return a.ctx.Done() }
 
 // RequestShutdown cancels the app runtime context. It does not stop components.
-func (a *App) RequestShutdown() { a.cancel() }
+func (a *App) RequestShutdown() { a.cancel(nil) }
+
+// RequestShutdownCause cancels the runtime. The first cause is available
+// through context.Cause(a.Context()). A nil cause means context.Canceled.
+func (a *App) RequestShutdownCause(err error) { a.cancel(err) }
 
 // Start runs each component's OnStart callback. ctx controls the entire startup
 // phase, not each component independently. Start must not be called concurrently
@@ -249,6 +258,7 @@ func (a *App) Start(ctx context.Context) error {
 		}
 	}
 	if err != nil {
+		a.RequestShutdownCause(err)
 		stopCtx := a.shutdownContext()
 		defer stopCtx.cancel()
 		return errors.Join(err, a.Close(stopCtx.ctx))
@@ -334,7 +344,7 @@ func (a *App) Run() error {
 		go func() {
 			<-signalCtx.Done()
 			a.logger.Debug("app shutdown requested")
-			a.cancel()
+			a.RequestShutdown()
 		}()
 	}
 
@@ -429,7 +439,7 @@ func (a *App) startComponent(ctx context.Context, c *Component) componentStartRe
 	a.startWG.Add(1)
 	go func() {
 		defer a.startWG.Done()
-		if err := c.OnStart(ctx); err != nil {
+		if err := a.invoke(ctx, c, PhaseStart, c.OnStart); err != nil {
 			startResultCh <- componentStartResult{err: fmt.Errorf("start %s: %w", c.Name(), err)}
 			return
 		}
@@ -507,7 +517,7 @@ func (a *App) stopComponents(ctx context.Context, components []*Component) ([]*C
 		}
 		c := components[i]
 		a.logger.Debug("stopping component", "component", c.Name())
-		if err := c.OnStop(ctx); err != nil {
+		if err := a.invoke(ctx, c, PhaseStop, c.OnStop); err != nil {
 			errs = append(errs, fmt.Errorf("stop %s: %w", c.Name(), err))
 			continue
 		}

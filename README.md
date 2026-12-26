@@ -346,6 +346,24 @@ Lifecycle methods must not be called concurrently on the same app. This includes
 
 The configured startup timeout covers the entire application startup phase, not each component independently. The configured stop timeout covers the entire internally managed shutdown phase used by `Run`, `RunOnce`, and startup rollback. Direct `Stop(ctx)` and `Close(ctx)` calls are controlled by the context supplied by the caller.
 
+## Shutdown causes and observation
+
+Call `a.RequestShutdownCause(err)` or resolve `app.RequestShutdownCauseFunc`
+in `Start`. Read the first reason with `context.Cause(a.Context())`. Normal
+shutdown uses `context.Canceled`. `Run` still returns startup and cleanup
+errors; inspect the cause separately for runtime failures.
+
+```go
+app.WithObserver(func(e app.Event) {
+    logger.Info("component callback", "component", e.Component,
+        "phase", e.Phase, "duration", e.Duration, "err", e.Err)
+})
+```
+
+Observers run synchronously when each callback returns, including rollback
+and retry attempts. Keep them fast and concurrency-safe. A late callback can
+report after a deadline. A successful start event alone does not imply readiness.
+
 ## Options
 
 - `app.WithDependency(value)` registers an app-scoped dependency.
