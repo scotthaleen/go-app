@@ -88,10 +88,11 @@ func (m *TaskManager) StartTask(parent context.Context, name string) Task {
 	m.tasks[id] = task
 	m.cancels[id] = cancel
 	m.wg.Add(1)
+	snapshot := *task
 	m.mu.Unlock()
 
 	go m.run(taskCtx, id)
-	return *task
+	return snapshot
 }
 
 func (m *TaskManager) StopTask(id int) bool {

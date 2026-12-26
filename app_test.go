@@ -454,11 +454,14 @@ func TestStartupFailureClosesApp(t *testing.T) {
 
 func TestStartupFailureWaitsForOutstandingStartCallbacksWithTimeout(t *testing.T) {
 	ready := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
 	blocked := testProvider{component: NewComponent(
 		WithName("blocked"),
 		WithOnStart(func(ctx context.Context) error {
 			close(ready)
-			select {}
+			<-release
+			return ctx.Err()
 		}),
 	)}
 	failing := testProvider{component: NewComponent(
@@ -720,6 +723,41 @@ func TestCloseHonorsContextWhileWaitingForStartCallbacks(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "wait for component start callbacks") || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Close error = %v, want start callback wait deadline", err)
 	}
+}
+
+func TestCloseReusesStartupWaiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		stops := 0
+		c := NewComponent(
+			WithOnStart(func(context.Context) error {
+				<-release
+				return nil
+			}),
+			WithOnStop(func(context.Context) error {
+				stops++
+				return nil
+			}),
+		)
+		a := New(t.Context(), WithComponent(c), WithStartTimeout(time.Second), WithStopTimeout(time.Second))
+		err := a.Start(t.Context())
+		done := a.startDone
+		if !errors.Is(err, context.DeadlineExceeded) || done == nil {
+			t.Errorf("expected rollback to time out waiting for startup, got %v", err)
+		}
+		for range 3 {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			err := a.Close(ctx)
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) || a.startDone != done {
+				t.Errorf("expected Close to time out on the same waiter, got %v", err)
+			}
+		}
+		close(release)
+		if err := a.Close(t.Context()); err != nil || stops != 1 {
+			t.Fatalf("Close = %v, stops = %d, want nil and 1", err, stops)
+		}
+	})
 }
 
 func TestCloseStopContextIncludesAppRegistry(t *testing.T) {

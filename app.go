@@ -31,6 +31,7 @@ type App struct {
 	initialized   []*Component
 	pending       []pendingComponentStart
 	startWG       sync.WaitGroup
+	startDone     <-chan struct{}
 
 	startTimeout   time.Duration
 	stopTimeout    time.Duration
@@ -361,14 +362,19 @@ func (a *App) Run() error {
 }
 
 func (a *App) waitStartCallbacks(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() {
-		a.startWG.Wait()
-		close(done)
-	}()
+	// Lifecycle calls are serialized and startup cannot resume after shutdown.
+	// Reuse the waiter if Close times out before a callback returns.
+	if a.startDone == nil {
+		done := make(chan struct{})
+		a.startDone = done
+		go func() {
+			a.startWG.Wait()
+			close(done)
+		}()
+	}
 
 	select {
-	case <-done:
+	case <-a.startDone:
 		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("wait for component start callbacks: %w", ctx.Err())
